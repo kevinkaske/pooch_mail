@@ -11,8 +11,6 @@ Email for [Pooch](https://github.com/kevinkaske/pooch) apps.
   waiting until email is set up.
 - Old messages are deleted after 30 days, since they hold their full text, including any sign-in or reset links.
 
-**In development: not released yet.**
-
 Requires PHP 8.3+, Pooch 1.6+ and MySQL.
 
 ## Contents

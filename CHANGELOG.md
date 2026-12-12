@@ -3,6 +3,11 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
+Nothing yet.
+
+## [0.1.0] - 2026-12-12
+The first release.
+
 ### Added
 - `PoochMail\Mailer`: renders a message from plain-text and HTML view templates (with a shared HTML layout), saves it
   in an `email_messages` table and sends it over SMTP with Symfony Mailer.
@@ -12,3 +17,5 @@ What changed in each release of pooch_mail.
   attempts.
 - `prune()` deletes old messages, which hold their full text.
 - `PoochMail\SendsMail` for controllers and jobs, and a migration, job and example templates in `setup/`.
+
+[0.1.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.1.0
