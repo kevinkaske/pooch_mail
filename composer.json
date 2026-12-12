@@ -12,7 +12,8 @@
 	"require": {
 		"php": ">=8.3",
 		"ext-json": "*",
-		"kevinkaske/pooch": "^1.6"
+		"kevinkaske/pooch": "^1.6",
+		"symfony/mailer": "^7.4 || ^8.0"
 	},
 	"require-dev": {
 		"phpunit/phpunit": "^13.4"

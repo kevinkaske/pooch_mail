@@ -3,4 +3,12 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
-Nothing yet.
+### Added
+- `PoochMail\Mailer`: renders a message from plain-text and HTML view templates (with a shared HTML layout), saves it
+  in an `email_messages` table and sends it over SMTP with Symfony Mailer.
+- Failed messages are kept and retried by the `send_email` job, up to `max_attempts` times. Each try claims the message
+  first, so it's never sent twice at once, and a message stuck sending for 15 minutes is tried again.
+- Without a DSN, development writes messages to `storage/mail/`, and production keeps them waiting without using up
+  attempts.
+- `prune()` deletes old messages, which hold their full text.
+- `PoochMail\SendsMail` for controllers and jobs, and a migration, job and example templates in `setup/`.

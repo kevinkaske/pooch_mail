@@ -1,12 +1,176 @@
 # pooch_mail
 
-Email for [Pooch](https://github.com/kevinkaske/pooch) apps: messages rendered from HTML and plain-text view templates,
-sent over SMTP with Symfony Mailer, logged in a table, and retried by a job when sending fails. Without SMTP settings,
-messages are written to a folder for development instead of being sent.
+Email for [Pooch](https://github.com/kevinkaske/pooch) apps.
+
+- Messages are rendered from plain-text and HTML view templates, with a shared HTML layout.
+- Every message is saved in an `email_messages` table, then sent straight away over SMTP (or any
+  [Symfony Mailer](https://symfony.com/doc/current/mailer.html) transport).
+- A message that can't be sent stays in the table, and a job tries it again, up to 5 times. A message is never sent by two
+  requests or jobs at once.
+- Without SMTP settings, development writes messages to `storage/mail/` so you can read them, and production keeps them
+  waiting until email is set up.
+- Old messages are deleted after 30 days, since they hold their full text, including any sign-in or reset links.
 
 **In development: not released yet.**
 
-Requires PHP 8.3+ and Pooch 1.6+.
+Requires PHP 8.3+, Pooch 1.6+ and MySQL.
+
+## Contents
+- [Install](#install)
+- [Set up](#set-up)
+- [Send email](#send-email)
+- [Templates](#templates)
+- [Reference](#reference)
+- [Development](#development)
+
+## Install
+
+```shell
+composer require kevinkaske/pooch_mail
+```
+
+## Set up
+
+### 1. Config
+
+In `config/config.php`:
+
+```php
+$config['mail'] = array(
+	'dsn' => env('MAIL_DSN', ''),     // smtp://user:pass@smtp.example.com:587
+	'from' => env('MAIL_FROM', ''),   // hello@example.com
+	'from_name' => 'Example',
+);
+```
+
+and on the server, in `.env` (see
+[Keeping secrets out of your code](https://github.com/kevinkaske/pooch/blob/master/DEPLOYMENT.md#keeping-secrets-out-of-your-code)):
+
+```shell
+MAIL_DSN="smtp://apikey:YOUR_PASSWORD@smtp.example.com:587"
+MAIL_FROM=hello@example.com
+```
+
+Put the DSN in quotes if it contains `#`. Characters such as `@`, `:` or `/` in the user name or password must be
+percent-encoded in the DSN (`@` is `%40`).
+
+All settings, with their defaults:
+
+| Key | Default | |
+| --- | --- | --- |
+| `dsn` | `''` | Where to send: a Symfony Mailer DSN. Without one, development writes to `dev_folder` and production waits. |
+| `from` | `''` | The address messages come from. Required for sending. |
+| `from_name` | `''` | The name shown with it. |
+| `reply_to` | `''` | Where replies go, if not to `from`. |
+| `table` | `email_messages` | The table messages are kept in. |
+| `views` | `emails` | Templates are in `views/emails/`. |
+| `layout` | `_layout` | HTML messages are wrapped in `views/emails/_layout.html.php`, if it exists. `''` for none. |
+| `max_attempts` | `5` | Tries before a message is given up on. |
+| `dev_folder` | `storage/mail` in the app | Where development writes messages when there's no `dsn`. |
+
+In development, add `/storage/` to your `.gitignore`.
+
+### 2. Table
+
+Copy `setup/20260101000000_create_email_messages.php` into your `migrations/` folder, give it a current timestamp, and run
+`vendor/bin/phinx migrate`.
+
+### 3. The retry job
+
+Copy `setup/jobs/send_email.php` to `jobs/`, and run it every few minutes from cron. It sends messages that couldn't be sent
+straight away, and deletes messages older than 30 days:
+
+```shell
+*/5 * * * * cd /var/www/example && vendor/bin/pooch-job send_email
+```
+
+### 4. Templates
+
+Copy `setup/views/emails/` to `views/emails/`: a layout and an example `welcome` message.
+
+## Send email
+
+Add `PoochMail\SendsMail` to a controller (or to `ApplicationController`, for all of them):
+
+```php
+class AccountsController extends ApplicationController{
+	use PoochMail\SendsMail;
+
+	function create(){
+		//...
+		$this->mailer()->send($user['email'], 'Welcome to Example', 'welcome', array(
+			'name' => $user['name'],
+			'sign_in_url' => appUrl('/login'),
+		));
+		$this->redirect('/welcome');
+	}
+}
+```
+
+`send()` renders the message, saves it and sends it, then returns its id. A delivery problem doesn't throw: the message is
+kept and the job tries it again. A mistake in your code does throw `InvalidArgumentException`: an invalid address, an empty
+subject, or a missing template. Nothing is saved then.
+
+Each message goes to one address. To send to several people, call `send()` for each.
+
+Outside a controller, create a mailer with the database and config:
+
+```php
+$mailer = new PoochMail\Mailer($db, $config);
+```
+
+## Templates
+
+Each message is a template in `views/emails/`:
+
+- `welcome.text.php`: the plain-text version. Required.
+- `welcome.html.php`: the HTML version. Optional; without it the message is plain text only.
+
+The variables you pass to `send()` are available by name, plus `$subject`. Escape values in HTML templates with `h()`;
+the plain-text version shows them as they are:
+
+```php
+<p>Hi <?php echo h($name); ?>,</p>
+<p><a href="<?php echo h($sign_in_url); ?>">Sign in</a></p>
+```
+
+```php
+Hi <?php echo $name; ?>,
+
+Sign in at <?php echo $sign_in_url; ?>
+```
+
+PHP removes the line break right after a closing `?>` tag. In plain-text templates, leave a space after the tag at the
+end of a line to keep the break; pooch_mail removes trailing spaces and extra blank lines.
+
+HTML messages are wrapped in `views/emails/_layout.html.php`, which gets the message's HTML as `$body`. Many email apps
+ignore `<style>`, so use inline styles. Links need full addresses: use `appUrl()`.
+
+## Reference
+
+| Method | |
+| --- | --- |
+| `send($to, $subject, $template, $vars)` | Renders, saves and sends a message. Returns its id. |
+| `render($template, $vars)` | The plain text and HTML (or `null`), without saving or sending. Handy for previews and tests. |
+| `deliver($id)` | Tries one saved message now. `true` when it was sent. |
+| `retry($limit = 100)` | Tries every waiting or failed message with attempts left. Returns `[sent, failed]`. |
+| `prune($days = 30)` | Deletes messages sent, or given up on, more than `$days` days ago. Returns how many. |
+| `isConfigured()` | `true` when `from` and `dsn` are set. |
+
+The table's `status` is `pending` (waiting to be sent), `sending`, `sent` or `failed`, with the number of `attempts`
+and the `last_error`. A message stuck in `sending` for 15 minutes (its request or job stopped) is tried again. Times
+are in UTC.
+
+## Development
+
+```shell
+composer install
+composer test
+```
+
+The tests need MySQL: they create a `pooch_mail_test` database, as `root` with no password unless
+`POOCH_MAIL_TEST_DB_HOST`, `POOCH_MAIL_TEST_DB_USER` and `POOCH_MAIL_TEST_DB_PASS` are set. Sending uses an in-memory
+transport.
 
 ## License
 

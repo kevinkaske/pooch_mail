@@ -1,0 +1,271 @@
+<?php
+declare(strict_types=1);
+
+namespace PoochMail;
+
+use Closure;
+use InvalidArgumentException;
+use MysqliDb;
+use RuntimeException;
+use Symfony\Component\Mailer\Mailer as SymfonyMailer;
+use Symfony\Component\Mailer\Transport;
+use Symfony\Component\Mailer\Transport\TransportInterface;
+use Symfony\Component\Mime\Address;
+use Symfony\Component\Mime\Email;
+use Throwable;
+
+/**
+ * Outgoing email for a Pooch app.
+ *
+ * send() renders a message from view templates, saves it in the email_messages table and
+ * sends it straight away. A message that can't be sent stays in the table and the
+ * send_email job tries it again, up to max_attempts times. Without a DSN, development
+ * writes messages to storage/mail/ so you can read them, and production keeps them
+ * waiting until email is set up.
+ *
+ * Each try first claims the message in the table, so a message is never sent by two
+ * requests or jobs at once.
+ */
+final class Mailer
+{
+	/** A message stuck "sending" this long (its process died) can be tried again. */
+	public const STALE_AFTER = 900;
+
+	/** @var array<string,mixed> */
+	private array $settings;
+	private Closure $clock;
+
+	/**
+	 * @param array<string,mixed> $config the app's $config, with $config['mail'] and $config['env']
+	 * @param TransportInterface|null $transport sends instead of the DSN (for tests)
+	 */
+	public function __construct(private MysqliDb $db, array $config, private ?TransportInterface $transport = null, ?Closure $clock = null)
+	{
+		$this->settings = Settings::fromConfig($config);
+		$this->clock = $clock ?? static fn (): int => time();
+	}
+
+	/** True when messages can be sent: a from address and a DSN (or a transport). */
+	public function isConfigured(): bool
+	{
+		return $this->settings['from'] !== '' && ($this->transport !== null || $this->settings['dsn'] !== '');
+	}
+
+	/**
+	 * Render views/emails/<template>.text.php (and .html.php, if there is one) with $vars,
+	 * save the message and try to send it. Returns the message's id.
+	 *
+	 * A problem sending doesn't throw: the message stays in the table to be tried again. A
+	 * bad address, subject or template does throw, since that's a mistake in the code.
+	 *
+	 * @param array<string,mixed> $vars variables for the templates; $subject is added
+	 */
+	public function send(string $to, string $subject, string $template, array $vars = []): int
+	{
+		$to = trim($to);
+		try {
+			new Address($to);
+		} catch (Throwable) {
+			throw new InvalidArgumentException('Not an email address: '.$to);
+		}
+		$subject = trim(preg_replace('/[\r\n\t]+/', ' ', $subject));
+		if ($subject === '') {
+			throw new InvalidArgumentException('An email needs a subject.');
+		}
+		[$text, $html] = $this->render($template, ['subject' => $subject] + $vars);
+
+		$id = $this->db->insert($this->settings['table'], [
+			'to_email' => $to,
+			'subject' => $subject,
+			'body_text' => $text,
+			'body_html' => $html,
+			'status' => 'pending',
+			'attempts' => 0,
+			'created_at' => $this->timestamp(),
+		]);
+		if (!$id) {
+			throw new RuntimeException('Could not save the email: '.$this->db->getLastError());
+		}
+		$this->deliver((int) $id);
+		return (int) $id;
+	}
+
+	/**
+	 * The plain text and HTML (or null) of a message, without saving or sending it.
+	 *
+	 * @return array{string,string|null}
+	 */
+	public function render(string $template, array $vars = []): array
+	{
+		if (!isSafeViewPath($template)) {
+			throw new InvalidArgumentException('Not a template name: '.$template.'. Use a name like "welcome" or "orders/shipped".');
+		}
+		$dir = ROOT.'/views/'.$this->settings['views'].'/';
+		if (!is_file($dir.$template.'.text.php')) {
+			throw new InvalidArgumentException('Missing email template views/'.$this->settings['views'].'/'.$template.'.text.php');
+		}
+
+		// Plain text: drop trailing spaces (templates often leave a space after a closing
+		// tag so PHP keeps the line break) and squeeze runs of blank lines
+		$text = self::include($dir.$template.'.text.php', $vars);
+		$text = preg_replace('/[ \t]+$/m', '', $text);
+		$text = trim(preg_replace("/\n{3,}/", "\n\n", $text))."\n";
+
+		$html = null;
+		if (is_file($dir.$template.'.html.php')) {
+			$html = self::include($dir.$template.'.html.php', $vars);
+			$layout = $this->settings['layout'];
+			if ($layout !== '' && is_file($dir.$layout.'.html.php')) {
+				$html = self::include($dir.$layout.'.html.php', ['body' => $html] + $vars);
+			}
+		}
+		return [$text, $html];
+	}
+
+	/**
+	 * Try to send one saved message now. Returns true when it was sent. Returns false when it
+	 * failed (it will be tried again), when it's already sent, being sent or out of attempts,
+	 * and in production while email isn't set up.
+	 */
+	public function deliver(int $id): bool
+	{
+		return $this->attempt($id) === true;
+	}
+
+	/**
+	 * Try every message that is waiting or failed (oldest first, at most $limit). Run it from
+	 * the send_email job every few minutes. Returns [sent, failed].
+	 *
+	 * @return array{int,int}
+	 */
+	public function retry(int $limit = 100): array
+	{
+		[$where, $params] = $this->triable();
+		$rows = $this->db->rawQuery('SELECT id FROM `'.$this->settings['table'].'` WHERE '.$where.' ORDER BY id LIMIT '.max(1, $limit), $params);
+		$sent = 0;
+		$failed = 0;
+		foreach ((array) $rows as $row) {
+			$result = $this->attempt((int) $row['id']);
+			if ($result === true) {
+				$sent++;
+			} elseif ($result === false) {
+				$failed++;
+			}
+		}
+		return [$sent, $failed];
+	}
+
+	/**
+	 * Delete messages sent, or given up on, more than $days days ago. Messages keep their full
+	 * text, including any sign-in or password reset links, so don't keep them longer than you
+	 * need. Returns how many were deleted.
+	 */
+	public function prune(int $days = 30): int
+	{
+		$before = $this->timestamp($this->now() - max(0, $days) * 86400);
+		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND attempts >= ? AND created_at < ?)',
+			['sent', $before, 'failed', $this->settings['max_attempts'], $before]);
+		return (int) $this->db->count;
+	}
+
+	/** null: not tried (already sent, being sent, out of attempts, or waiting for email to be set up) */
+	private function attempt(int $id): ?bool
+	{
+		$table = $this->settings['table'];
+		$developmentFile = !$this->isConfigured() && $this->settings['env'] === 'dev';
+		if (!$this->isConfigured() && !$developmentFile) {
+			// Waiting for email to be set up doesn't use up attempts
+			$this->db->rawQuery('UPDATE `'.$table.'` SET last_error = ? WHERE id = ? AND status = ?',
+				['Email isn\'t set up: set dsn and from in $config[\'mail\'].', $id, 'pending']);
+			return null;
+		}
+
+		// Claim the message, so no other request or job sends it at the same time
+		[$where, $params] = $this->triable();
+		$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, attempts = attempts + 1, locked_at = ? WHERE id = ? AND '.$where,
+			array_merge(['sending', $this->timestamp(), $id], $params));
+		if ((int) $this->db->count !== 1) {
+			return null;
+		}
+		$message = $this->db->rawQueryOne('SELECT * FROM `'.$table.'` WHERE id = ?', [$id]);
+
+		try {
+			if ($developmentFile) {
+				$this->writeToFolder($message);
+			} else {
+				$email = (new Email())
+					->from(new Address($this->settings['from'], $this->settings['from_name']))
+					->to($message['to_email'])
+					->subject($message['subject'])
+					->text($message['body_text']);
+				if ($message['body_html'] !== null) {
+					$email->html($message['body_html']);
+				}
+				if ($this->settings['reply_to'] !== '') {
+					$email->replyTo($this->settings['reply_to']);
+				}
+				(new SymfonyMailer($this->transport ?? Transport::fromDsn($this->settings['dsn'])))->send($email);
+			}
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, sent_at = ?, last_error = NULL, locked_at = NULL WHERE id = ?',
+				['sent', $this->timestamp(), $id]);
+			return true;
+		} catch (Throwable $e) {
+			error_log('pooch_mail: email '.$id.' to '.$message['to_email'].' failed (attempt '.$message['attempts'].'): '.$e->getMessage());
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ?, locked_at = NULL WHERE id = ?',
+				['failed', substr($e->getMessage(), 0, 2000), $id]);
+			return false;
+		}
+	}
+
+	/**
+	 * The condition for a message that may be tried now: waiting or failed with attempts left,
+	 * or stuck "sending" for longer than STALE_AFTER.
+	 *
+	 * @return array{string,list<mixed>}
+	 */
+	private function triable(): array
+	{
+		return ['attempts < ? AND (status IN (?, ?) OR (status = ? AND locked_at < ?))',
+			[$this->settings['max_attempts'], 'pending', 'failed', 'sending', $this->timestamp($this->now() - self::STALE_AFTER)]];
+	}
+
+	/** Development without a DSN: save the message where you can open it */
+	private function writeToFolder(array $message): void
+	{
+		$dir = $this->settings['dev_folder'];
+		if (!is_dir($dir) && !mkdir($dir, 0755, true) && !is_dir($dir)) {
+			throw new RuntimeException('Could not create '.$dir);
+		}
+		$name = $dir.'/'.gmdate('Ymd-His', $this->now()).'-'.(int) $message['id'];
+		$from = $this->settings['from'] !== '' ? $this->settings['from'] : '(no from address set)';
+		file_put_contents($name.'.txt', 'From: '.$from."\nTo: ".$message['to_email']."\nSubject: ".$message['subject']."\n\n".$message['body_text']);
+		if ($message['body_html'] !== null) {
+			file_put_contents($name.'.html', $message['body_html']);
+		}
+	}
+
+	private function now(): int
+	{
+		return ($this->clock)();
+	}
+
+	/** Times are stored in UTC */
+	private function timestamp(?int $time = null): string
+	{
+		return gmdate('Y-m-d H:i:s', $time ?? $this->now());
+	}
+
+	/** Render a template file with only $vars in scope */
+	private static function include(string $poochMailFile, array $poochMailVars): string
+	{
+		extract($poochMailVars, EXTR_SKIP);
+		ob_start();
+		try {
+			include $poochMailFile;
+			return (string) ob_get_clean();
+		} catch (Throwable $e) {
+			ob_end_clean();
+			throw $e;
+		}
+	}
+}

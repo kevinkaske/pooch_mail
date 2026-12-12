@@ -1,0 +1,272 @@
+<?php
+declare(strict_types=1);
+
+namespace PoochMail\Tests;
+
+use InvalidArgumentException;
+use MysqliDb;
+use PHPUnit\Framework\TestCase;
+use PoochMail\Mailer;
+use PoochMail\SendsMail;
+use PoochMail\Settings;
+
+/**
+ * Runs against a MySQL database named pooch_mail_test (created if missing), as root with
+ * no password, or POOCH_MAIL_TEST_DB_* environment variables.
+ */
+final class MailerTest extends TestCase
+{
+	private static MysqliDb $db;
+	private MemoryTransport $transport;
+	private string $folder;
+
+	private const CONFIG = [
+		'env' => 'prod',
+		'mail' => ['from' => 'hello@example.com', 'from_name' => 'Example', 'reply_to' => 'help@example.com'],
+	];
+
+	public static function setUpBeforeClass(): void
+	{
+		$host = getenv('POOCH_MAIL_TEST_DB_HOST') ?: 'localhost';
+		$user = getenv('POOCH_MAIL_TEST_DB_USER') ?: 'root';
+		$pass = getenv('POOCH_MAIL_TEST_DB_PASS') ?: '';
+		$name = 'pooch_mail_test';
+		mysqli_report(MYSQLI_REPORT_OFF);
+		$server = @new \mysqli($host, $user, $pass);
+		if ($server->connect_errno) {
+			self::markTestSkipped('MySQL is not available: '.$server->connect_error);
+		}
+		$server->query('CREATE DATABASE IF NOT EXISTS `'.$name.'` CHARACTER SET utf8mb4');
+		$server->close();
+		self::$db = new MysqliDb($host, $user, $pass, $name);
+		// The same table as setup/20260101000000_create_email_messages.php
+		self::$db->rawQuery('DROP TABLE IF EXISTS email_messages');
+		self::$db->rawQuery('CREATE TABLE email_messages (
+			id INT AUTO_INCREMENT PRIMARY KEY,
+			to_email VARCHAR(320) NOT NULL,
+			subject VARCHAR(255) NOT NULL,
+			body_text MEDIUMTEXT NOT NULL,
+			body_html MEDIUMTEXT NULL,
+			status VARCHAR(10) NOT NULL DEFAULT \'pending\',
+			attempts INT NOT NULL DEFAULT 0,
+			last_error TEXT NULL,
+			created_at DATETIME NOT NULL,
+			locked_at DATETIME NULL,
+			sent_at DATETIME NULL,
+			KEY status_attempts (status, attempts)
+		) DEFAULT CHARSET=utf8mb4');
+	}
+
+	protected function setUp(): void
+	{
+		self::$db->rawQuery('DELETE FROM email_messages');
+		$this->transport = new MemoryTransport();
+		$this->folder = sys_get_temp_dir().'/pooch_mail_test_'.bin2hex(random_bytes(4));
+	}
+
+	protected function tearDown(): void
+	{
+		foreach (glob($this->folder.'/*') ?: [] as $file) {
+			unlink($file);
+		}
+		if (is_dir($this->folder)) {
+			rmdir($this->folder);
+		}
+	}
+
+	private function mailer(array $config = self::CONFIG, ?int $now = null, bool $transport = true): Mailer
+	{
+		$config['mail']['dev_folder'] = $this->folder;
+		return new Mailer(self::$db, $config, $transport ? $this->transport : null, $now === null ? null : static fn (): int => $now);
+	}
+
+	private function row(int $id): array
+	{
+		return self::$db->rawQueryOne('SELECT * FROM email_messages WHERE id = ?', [$id]);
+	}
+
+	public function testSendRendersSavesAndSends(): void
+	{
+		$id = $this->mailer()->send(' sam@example.com ', 'Your code', 'hello', ['name' => 'Sam <&>', 'code' => '42']);
+
+		self::assertCount(1, $this->transport->sent);
+		$email = $this->transport->sent[0];
+		self::assertSame('sam@example.com', $email->getTo()[0]->getAddress());
+		self::assertSame('hello@example.com', $email->getFrom()[0]->getAddress());
+		self::assertSame('Example', $email->getFrom()[0]->getName());
+		self::assertSame('help@example.com', $email->getReplyTo()[0]->getAddress());
+		self::assertSame('Your code', $email->getSubject());
+		// Trailing spaces dropped, blank lines squeezed
+		self::assertSame("Hi Sam <&>,\n\nYour code is 42.\n", $email->getTextBody());
+		// The layout wraps the HTML; the template escapes with h()
+		self::assertSame("<html><title>Your code</title><body><p>Hi Sam &lt;&amp;&gt;, your code is <b>42</b>.</p>\n</body></html>\n", $email->getHtmlBody());
+
+		$row = $this->row($id);
+		self::assertSame('sent', $row['status']);
+		self::assertSame(1, $row['attempts']);
+		self::assertNotNull($row['sent_at']);
+		self::assertNull($row['locked_at']);
+	}
+
+	public function testTextOnlyTemplate(): void
+	{
+		$this->mailer()->send('sam@example.com', 'Note', 'plain');
+		self::assertNull($this->transport->sent[0]->getHtmlBody());
+		self::assertSame("Just text.\n", $this->transport->sent[0]->getTextBody());
+	}
+
+	public function testFailedSendsAreKeptAndRetried(): void
+	{
+		$this->transport->fail = true;
+		$id = $this->mailer()->send('x@example.com', 'Hello', 'plain');
+		$row = $this->row($id);
+		self::assertSame('failed', $row['status']);
+		self::assertSame(1, $row['attempts']);
+		self::assertStringContainsString('SMTP server unavailable', $row['last_error']);
+
+		$this->transport->fail = false;
+		self::assertSame([1, 0], $this->mailer()->retry());
+		self::assertSame('sent', $this->row($id)['status']);
+		self::assertNull($this->row($id)['last_error']);
+		self::assertSame([0, 0], $this->mailer()->retry(), 'sent messages are not sent again');
+		self::assertCount(1, $this->transport->sent);
+	}
+
+	public function testGivesUpAfterMaxAttempts(): void
+	{
+		$this->transport->fail = true;
+		$config = self::CONFIG;
+		$config['mail']['max_attempts'] = 3;
+		$id = $this->mailer($config)->send('x@example.com', 'Hello', 'plain');
+		self::assertSame([0, 1], $this->mailer($config)->retry());
+		self::assertSame([0, 1], $this->mailer($config)->retry());
+		self::assertSame([0, 0], $this->mailer($config)->retry(), 'out of attempts');
+		self::assertSame(3, $this->row($id)['attempts']);
+		$this->transport->fail = false;
+		self::assertFalse($this->mailer($config)->deliver($id));
+	}
+
+	public function testAMessageIsNeverSentTwiceAtOnce(): void
+	{
+		$id = self::$db->insert('email_messages', ['to_email' => 'x@example.com', 'subject' => 'Hi', 'body_text' => 'Hi',
+			'status' => 'sending', 'attempts' => 1, 'locked_at' => gmdate('Y-m-d H:i:s'), 'created_at' => gmdate('Y-m-d H:i:s')]);
+		self::assertFalse($this->mailer()->deliver($id), 'another process is sending it');
+		self::assertSame([0, 0], $this->mailer()->retry());
+		self::assertCount(0, $this->transport->sent);
+
+		// If that process died, the message is tried again once its claim is old
+		$later = time() + Mailer::STALE_AFTER + 60;
+		self::assertSame([1, 0], $this->mailer(self::CONFIG, $later)->retry());
+		self::assertCount(1, $this->transport->sent);
+		self::assertSame(2, $this->row($id)['attempts']);
+	}
+
+	public function testProductionWithoutEmailSetUpKeepsMessagesWaiting(): void
+	{
+		$config = ['env' => 'prod', 'mail' => ['from' => 'hello@example.com']];
+		$id = $this->mailer($config, null, false)->send('x@example.com', 'Hello', 'plain');
+		$row = $this->row($id);
+		self::assertSame('pending', $row['status']);
+		self::assertSame(0, $row['attempts'], 'waiting for setup does not use up attempts');
+		self::assertStringContainsString('isn\'t set up', $row['last_error']);
+		self::assertSame([0, 0], $this->mailer($config, null, false)->retry());
+
+		// Once it's set up, the job sends it
+		self::assertSame([1, 0], $this->mailer()->retry());
+		self::assertSame('sent', $this->row($id)['status']);
+	}
+
+	public function testDevelopmentWithoutADsnWritesToAFolder(): void
+	{
+		$config = ['env' => 'dev', 'mail' => []];
+		$id = $this->mailer($config, null, false)->send('x@example.com', 'Your code', 'hello', ['name' => 'Sam', 'code' => '7']);
+		self::assertSame('sent', $this->row($id)['status']);
+		$text = glob($this->folder.'/*-'.$id.'.txt');
+		$html = glob($this->folder.'/*-'.$id.'.html');
+		self::assertCount(1, $text);
+		self::assertCount(1, $html);
+		self::assertStringStartsWith("From: (no from address set)\nTo: x@example.com\nSubject: Your code\n\nHi Sam,", file_get_contents($text[0]));
+		self::assertStringContainsString('<b>7</b>', file_get_contents($html[0]));
+		self::assertCount(0, $this->transport->sent);
+	}
+
+	public function testMistakesThrowAndSaveNothing(): void
+	{
+		$attempts = [
+			'a bad address' => fn () => $this->mailer()->send('not an address', 'Hi', 'plain'),
+			'two addresses' => fn () => $this->mailer()->send('a@example.com, b@example.com', 'Hi', 'plain'),
+			'an empty subject' => fn () => $this->mailer()->send('a@example.com', " \r\n", 'plain'),
+			'a path outside views' => fn () => $this->mailer()->send('a@example.com', 'Hi', '../secrets'),
+			'a missing template' => fn () => $this->mailer()->send('a@example.com', 'Hi', 'nope'),
+		];
+		foreach ($attempts as $name => $attempt) {
+			try {
+				$attempt();
+				self::fail('accepted '.$name);
+			} catch (InvalidArgumentException) {
+				self::assertSame(0, (int) self::$db->getValue('email_messages', 'COUNT(*)'), $name);
+			}
+		}
+	}
+
+	public function testLineBreaksInTheSubjectCantAddHeaders(): void
+	{
+		$this->mailer()->send('a@example.com', "Hi\r\nBcc: everyone@example.com", 'plain');
+		$email = $this->transport->sent[0];
+		self::assertSame('Hi Bcc: everyone@example.com', $email->getSubject());
+		self::assertSame([], $email->getBcc());
+	}
+
+	public function testPruneDeletesOldMessages(): void
+	{
+		$old = gmdate('Y-m-d H:i:s', time() - 40 * 86400);
+		$recent = gmdate('Y-m-d H:i:s', time() - 86400);
+		$rows = [
+			'old sent' => ['status' => 'sent', 'attempts' => 1, 'created_at' => $old, 'sent_at' => $old],
+			'recent sent' => ['status' => 'sent', 'attempts' => 1, 'created_at' => $recent, 'sent_at' => $recent],
+			'old given up' => ['status' => 'failed', 'attempts' => 5, 'created_at' => $old],
+			'old still retrying' => ['status' => 'failed', 'attempts' => 2, 'created_at' => $old],
+			'old waiting' => ['status' => 'pending', 'attempts' => 0, 'created_at' => $old],
+		];
+		foreach ($rows as $name => $row) {
+			self::$db->insert('email_messages', $row + ['to_email' => 'x@example.com', 'subject' => $name, 'body_text' => 'x']);
+		}
+		self::assertSame(2, $this->mailer()->prune(30));
+		self::assertSame(['old still retrying', 'old waiting', 'recent sent'], array_column(self::$db->rawQuery('SELECT subject FROM email_messages ORDER BY subject'), 'subject'));
+	}
+
+	public function testSettings(): void
+	{
+		$defaults = Settings::fromConfig([]);
+		self::assertSame('email_messages', $defaults['table']);
+		self::assertSame(5, $defaults['max_attempts']);
+		self::assertSame(ROOT.'/storage/mail', $defaults['dev_folder']);
+		self::assertSame('prod', $defaults['env']);
+		foreach ([['table' => 'x; DROP'], ['views' => '../x'], ['layout' => '/etc/x'], ['max_attempts' => 0],
+			['max_attempts' => '5'], ['from_name' => "A\r\nBcc: x@example.com"]] as $bad) {
+			try {
+				Settings::fromConfig(['mail' => $bad]);
+				self::fail('accepted '.json_encode($bad));
+			} catch (InvalidArgumentException) {
+				self::assertTrue(true);
+			}
+		}
+	}
+
+	public function testControllerTrait(): void
+	{
+		$controller = new class(self::$db) {
+			use SendsMail;
+			public array $config = ['env' => 'dev', 'mail' => ['dev_folder' => '']];
+			public function __construct(public MysqliDb $db)
+			{
+			}
+			public function get(): Mailer
+			{
+				return $this->mailer();
+			}
+		};
+		self::assertSame($controller->get(), $controller->get());
+		self::assertFalse($controller->get()->isConfigured());
+	}
+}
