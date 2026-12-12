@@ -1,0 +1,33 @@
+{
+	"name": "kevinkaske/pooch_mail",
+	"description": "Email for Pooch apps: HTML and plain-text messages rendered from views, sent over SMTP, logged in a table and retried when sending fails.",
+	"license": "MIT",
+	"authors": [
+		{
+			"name": "Kevin Kaske"
+		}
+	],
+	"minimum-stability": "dev",
+	"prefer-stable": true,
+	"require": {
+		"php": ">=8.3",
+		"ext-json": "*",
+		"kevinkaske/pooch": "^1.6"
+	},
+	"require-dev": {
+		"phpunit/phpunit": "^13.4"
+	},
+	"autoload": {
+		"psr-4": {
+			"PoochMail\\": "src/"
+		}
+	},
+	"autoload-dev": {
+		"psr-4": {
+			"PoochMail\\Tests\\": "tests/"
+		}
+	},
+	"scripts": {
+		"test": "phpunit"
+	}
+}
