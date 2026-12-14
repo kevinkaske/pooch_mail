@@ -113,8 +113,9 @@ Each message goes to one address. To send to several people, call `send()` for e
 
 ### Saving an email with the change it's about
 
-`send()` sends straight away. If a message must not be lost, such as one holding a gift card code that exists nowhere else, save it in the
-same database transaction as the change with `queue()`, then send it after the commit with `deliver()`:
+`send()` sends straight away. If a message must not be lost, such as one holding a gift card code that exists nowhere
+else, save it in the same database transaction as the change with `queue()`, then send it after the commit with
+`deliver()`:
 
 ```php
 $this->db->startTransaction();

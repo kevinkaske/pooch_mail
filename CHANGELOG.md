@@ -3,6 +3,9 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
+Nothing yet.
+
+## [0.2.0] - 2026-12-14
 
 ### Added
 - `Mailer::queue($to, $subject, $template, $vars)`: renders and saves a message like `send()`, without sending it, so it can be
@@ -22,4 +25,5 @@ The first release.
 - `prune()` deletes old messages, which hold their full text.
 - `PoochMail\SendsMail` for controllers and jobs, and a migration, job and example templates in `setup/`.
 
+[0.2.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.2.0
 [0.1.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.1.0
