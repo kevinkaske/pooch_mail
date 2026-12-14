@@ -23,6 +23,9 @@ use Throwable;
  * writes messages to storage/mail/ so you can read them, and production keeps them
  * waiting until email is set up.
  *
+ * queue() saves a message without sending it, so it can be saved in the same database
+ * transaction as the change it's about, and sent with deliver() after the commit.
+ *
  * Each try first claims the message in the table, so a message is never sent by two
  * requests or jobs at once.
  */
@@ -62,6 +65,26 @@ final class Mailer
 	 */
 	public function send(string $to, string $subject, string $template, array $vars = []): int
 	{
+		$id = $this->queue($to, $subject, $template, $vars);
+		$this->deliver($id);
+		return $id;
+	}
+
+	/**
+	 * Render and save a message like send(), but don't send it yet. Returns the message's id.
+	 *
+	 * The message is saved with the database connection the Mailer was built with, so inside
+	 * a transaction on that connection it's saved, or rolled back, with the rest of the
+	 * change. Call deliver($id) after the commit; if that never happens (the process stops),
+	 * the send_email job's retry() sends it. Don't deliver() before the commit: a rollback
+	 * would leave an email sent for a change that never happened.
+	 *
+	 * Throws like send() for a bad address, subject or template, and saves nothing then.
+	 *
+	 * @param array<string,mixed> $vars variables for the templates; $subject is added
+	 */
+	public function queue(string $to, string $subject, string $template, array $vars = []): int
+	{
 		$to = trim($to);
 		try {
 			new Address($to);
@@ -86,7 +109,6 @@ final class Mailer
 		if (!$id) {
 			throw new RuntimeException('Could not save the email: '.$this->db->getLastError());
 		}
-		$this->deliver((int) $id);
 		return (int) $id;
 	}
 

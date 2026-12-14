@@ -17,6 +17,8 @@ use PoochMail\Settings;
 final class MailerTest extends TestCase
 {
 	private static MysqliDb $db;
+	/** @var list<string> host, user, password and database, for a second connection */
+	private static array $connection;
 	private MemoryTransport $transport;
 	private string $folder;
 
@@ -38,7 +40,8 @@ final class MailerTest extends TestCase
 		}
 		$server->query('CREATE DATABASE IF NOT EXISTS `'.$name.'` CHARACTER SET utf8mb4');
 		$server->close();
-		self::$db = new MysqliDb($host, $user, $pass, $name);
+		self::$connection = [$host, $user, $pass, $name];
+		self::$db = new MysqliDb(...self::$connection);
 		// The same table as setup/20260101000000_create_email_messages.php
 		self::$db->rawQuery('DROP TABLE IF EXISTS email_messages');
 		self::$db->rawQuery('CREATE TABLE email_messages (
@@ -198,6 +201,69 @@ final class MailerTest extends TestCase
 			'an empty subject' => fn () => $this->mailer()->send('a@example.com', " \r\n", 'plain'),
 			'a path outside views' => fn () => $this->mailer()->send('a@example.com', 'Hi', '../secrets'),
 			'a missing template' => fn () => $this->mailer()->send('a@example.com', 'Hi', 'nope'),
+		];
+		foreach ($attempts as $name => $attempt) {
+			try {
+				$attempt();
+				self::fail('accepted '.$name);
+			} catch (InvalidArgumentException) {
+				self::assertSame(0, (int) self::$db->getValue('email_messages', 'COUNT(*)'), $name);
+			}
+		}
+	}
+
+	public function testQueueSavesWithoutSending(): void
+	{
+		$id = $this->mailer()->queue(' sam@example.com ', 'Your code', 'hello', ['name' => 'Sam', 'code' => '42']);
+		self::assertCount(0, $this->transport->sent);
+		$row = $this->row($id);
+		self::assertSame('pending', $row['status']);
+		self::assertSame(0, $row['attempts']);
+		self::assertSame('sam@example.com', $row['to_email']);
+		self::assertSame("Hi Sam,\n\nYour code is 42.\n", $row['body_text']);
+		self::assertStringContainsString('<b>42</b>', $row['body_html']);
+
+		self::assertTrue($this->mailer()->deliver($id));
+		self::assertCount(1, $this->transport->sent);
+		self::assertSame('Your code', $this->transport->sent[0]->getSubject());
+		self::assertSame('sent', $this->row($id)['status']);
+		self::assertFalse($this->mailer()->deliver($id), 'not sent twice');
+	}
+
+	public function testRetrySendsQueuedMessages(): void
+	{
+		$id = $this->mailer()->queue('sam@example.com', 'Hello', 'plain');
+		self::assertSame([1, 0], $this->mailer()->retry());
+		self::assertSame('sent', $this->row($id)['status']);
+		self::assertCount(1, $this->transport->sent);
+	}
+
+	public function testQueueInsideATransaction(): void
+	{
+		// Rolled back with the change it's about
+		self::$db->startTransaction();
+		$this->mailer()->queue('sam@example.com', 'Hello', 'plain');
+		self::$db->rollback();
+		self::assertSame(0, (int) self::$db->getValue('email_messages', 'COUNT(*)'));
+
+		// Committed with it; until the commit, other connections (the job) can't see it
+		self::$db->startTransaction();
+		$id = $this->mailer()->queue('sam@example.com', 'Hello', 'plain');
+		$other = new MysqliDb(...self::$connection);
+		self::assertSame([0, 0], (new Mailer($other, self::CONFIG, $this->transport))->retry());
+		self::$db->commit();
+		self::assertSame([1, 0], (new Mailer($other, self::CONFIG, $this->transport))->retry());
+		self::assertSame('sent', $this->row($id)['status']);
+		$other->disconnect();
+	}
+
+	public function testQueueMistakesThrowAndSaveNothing(): void
+	{
+		$attempts = [
+			'a bad address' => fn () => $this->mailer()->queue('not an address', 'Hi', 'plain'),
+			'an empty subject' => fn () => $this->mailer()->queue('a@example.com', ' ', 'plain'),
+			'a path outside views' => fn () => $this->mailer()->queue('a@example.com', 'Hi', '../secrets'),
+			'a missing template' => fn () => $this->mailer()->queue('a@example.com', 'Hi', 'nope'),
 		];
 		foreach ($attempts as $name => $attempt) {
 			try {

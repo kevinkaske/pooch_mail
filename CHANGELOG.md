@@ -3,7 +3,11 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
-Nothing yet.
+
+### Added
+- `Mailer::queue($to, $subject, $template, $vars)`: renders and saves a message like `send()`, without sending it, so it can be
+  saved in the same database transaction as the change it's about. Send it after the commit with `deliver($id)`; the
+  `send_email` job sends any that never were.
 
 ## [0.1.0] - 2026-12-12
 The first release.

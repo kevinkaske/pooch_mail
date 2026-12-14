@@ -111,7 +111,30 @@ subject, or a missing template. Nothing is saved then.
 
 Each message goes to one address. To send to several people, call `send()` for each.
 
-Outside a controller, create a mailer with the database and config:
+### Saving an email with the change it's about
+
+`send()` sends straight away. If a message must not be lost, such as one holding a gift card code that exists nowhere else, save it in the
+same database transaction as the change with `queue()`, then send it after the commit with `deliver()`:
+
+```php
+$this->db->startTransaction();
+$this->db->insert('gift_cards', array('code' => $code, 'order_id' => $order_id));
+$email_id = $this->mailer()->queue($order['email'], 'Your gift card', 'gift_card', array('code' => $code));
+$this->db->commit();
+
+$this->mailer()->deliver($email_id);
+```
+
+`queue()` renders and saves the message like `send()`, and throws the same way, but doesn't send it. It uses the mailer's database
+connection (`SendsMail` uses `$this->db`), so a rollback removes the message along with the change, and a commit keeps both. If the
+request stops before `deliver()`, the job sends the message.
+
+Call `deliver()` after the commit, not inside the transaction: if the transaction were rolled back, the email would already be sent.
+Messages queued with a `Mailer` built on a different connection than the transaction's are saved straight away, outside it.
+
+### Outside a controller
+
+Create a mailer with the database and config:
 
 ```php
 $mailer = new PoochMail\Mailer($db, $config);
@@ -149,6 +172,7 @@ ignore `<style>`, so use inline styles. Links need full addresses: use `appUrl()
 | Method | |
 | --- | --- |
 | `send($to, $subject, $template, $vars)` | Renders, saves and sends a message. Returns its id. |
+| `queue($to, $subject, $template, $vars)` | Renders and saves a message without sending it, for saving it inside a transaction. Returns its id. |
 | `render($template, $vars)` | The plain text and HTML (or `null`), without saving or sending. Handy for previews and tests. |
 | `deliver($id)` | Tries one saved message now. `true` when it was sent. |
 | `retry($limit = 100)` | Tries every waiting or failed message with attempts left. Returns `[sent, failed]`. |
