@@ -3,6 +3,9 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
+Nothing yet.
+
+## [0.4.0] - 2026-12-15
 
 ### Security
 - A message's text (`body_text` and `body_html`) is cleared as soon as it's sent, and 2 days after the last attempt if it's
@@ -72,6 +75,7 @@ The first release.
 - `prune()` deletes old messages, which hold their full text.
 - `PoochMail\SendsMail` for controllers and jobs, and a migration, job and example templates in `setup/`.
 
+[0.4.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.4.0
 [0.3.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.2.0
 [0.1.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.1.0
