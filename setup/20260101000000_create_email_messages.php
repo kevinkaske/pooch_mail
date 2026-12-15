@@ -4,7 +4,7 @@ use Phinx\Migration\AbstractMigration;
 /**
  * Copy into your app's migrations folder (rename the timestamp to now), then run
  * vendor/bin/phinx migrate. One row for each email. Its text is cleared once
- * it's sent or given up on, unless keep_bodies is on. Times are UTC.
+ * it's sent, or keep_failed_days after it's given up on, unless keep_bodies is on. Times are UTC.
  */
 final class CreateEmailMessages extends AbstractMigration
 {

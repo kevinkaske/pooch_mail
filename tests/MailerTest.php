@@ -452,47 +452,105 @@ final class MailerTest extends TestCase
 		self::assertNotNull($row['sent_at']);
 	}
 
-	public function testTheTextIsKeptForRetriesAndClearedWhenGivenUpOn(): void
+	/** A message that has just used its last attempt, at $now */
+	private function givenUp(array $config, int $now): int
 	{
-		$config = self::CONFIG;
-		$config['mail']['max_attempts'] = 2;
-		$vars = ['name' => 'Sam', 'code' => '42'];
 		$this->transport->fail = true;
-		$recovers = $this->mailer($config)->send('sam@example.com', 'Your code', 'hello', $vars);
-		self::assertStringContainsString('42', $this->row($recovers)['body_text']);
-		self::assertStringContainsString('42', $this->row($recovers)['body_html']);
+		$id = $this->mailer($config, $now)->send('sam@example.com', 'Your code', 'hello', ['name' => 'Sam', 'code' => '42']);
 		$this->transport->fail = false;
-		self::assertSame([1, 0], $this->mailer($config)->retry());
-		self::assertStringContainsString('42', $this->transport->sent[0]->getHtmlBody());
-		self::assertSame('', $this->row($recovers)['body_text']);
-
-		$this->transport->fail = true;
-		$fails = $this->mailer($config)->send('sam@example.com', 'Your code', 'hello', $vars);
-		self::assertSame([0, 1], $this->mailer($config)->retry());
-		$row = $this->row($fails);
-		self::assertSame(['failed', 2, '', null], [$row['status'], $row['attempts'], $row['body_text'], $row['body_html']]);
-		self::assertNotNull($row['last_error']);
-
-		// More attempts later must not send it blank, and it's still pruned
-		$this->transport->fail = false;
-		$config['mail']['max_attempts'] = 10;
-		self::assertSame([0, 0], $this->mailer($config)->retry());
-		self::assertFalse($this->mailer($config)->deliver($fails));
-		self::assertCount(1, $this->transport->sent);
-		self::assertSame(2, $this->mailer($config, time() + 31 * 86400)->prune(30));
+		self::assertSame('failed', $this->row($id)['status']);
+		return $id;
 	}
 
-	public function testTheTextIsClearedWhenTheLastAttemptWasCutOff(): void
+	public function testTheTextIsKeptForRetries(): void
 	{
-		foreach ([false, true] as $keep) {
+		$now = time();
+		$id = $this->givenUp(self::CONFIG, $now);
+		// Attempts left: however old, it keeps its text and is sent whole
+		$later = $now + 10 * 86400;
+		$this->mailer(self::CONFIG, $later)->prune(30);
+		self::assertSame([1, 0], $this->mailer(self::CONFIG, $later)->retry());
+		self::assertStringContainsString('42', $this->transport->sent[0]->getHtmlBody());
+		self::assertSame('', $this->row($id)['body_text']);
+	}
+
+	public function testGivenUpMessagesKeepTheirTextForAFewDays(): void
+	{
+		$now = time();
+		foreach ([2 => [], 5 => ['keep_failed_days' => 5]] as $days => $setting) {
 			$config = self::CONFIG;
-			$config['mail']['keep_bodies'] = $keep;
-			$id = self::$db->insert('email_messages', ['to_email' => 'x@example.com', 'subject' => 'Hi', 'body_text' => 'secret', 'body_html' => 'secret',
-				'status' => 'sending', 'attempts' => 5, 'locked_at' => '2020-01-01 00:00:00', 'created_at' => '2020-01-01 00:00:00']);
-			$this->mailer($config)->retry();
+			$config['mail'] += ['max_attempts' => 1] + $setting;
+			$id = $this->givenUp($config, $now);
+
+			$this->mailer($config, $now + $days * 86400)->prune(30);
+			self::assertStringContainsString('42', $this->row($id)['body_text']);
+			self::assertStringContainsString('42', $this->row($id)['body_html']);
+
+			$this->mailer($config, $now + $days * 86400 + 1)->prune(30);
 			$row = $this->row($id);
-			self::assertSame(['failed', $keep ? 'secret' : '', $keep ? 'secret' : null], [$row['status'], $row['body_text'], $row['body_html']]);
+			self::assertSame(['failed', 1, '', null], [$row['status'], $row['attempts'], $row['body_text'], $row['body_html']]);
+			self::assertNotNull($row['last_error']);
 		}
+	}
+
+	public function testClearedMessagesAreNeverSentAndStillPruned(): void
+	{
+		$now = time();
+		$config = self::CONFIG;
+		$config['mail']['max_attempts'] = 1;
+		$id = $this->givenUp($config, $now);
+		$this->mailer($config, $now + 3 * 86400)->prune(30);
+		self::assertSame('', $this->row($id)['body_text']);
+
+		self::assertFalse($this->mailer($config)->resend($id));
+		$config['mail']['max_attempts'] = 10;
+		self::assertSame([0, 0], $this->mailer($config)->retry());
+		self::assertFalse($this->mailer($config)->deliver($id));
+		self::assertFalse($this->mailer($config)->resend($id));
+		self::assertCount(0, $this->transport->sent);
+		self::assertSame(1, $this->mailer($config, $now + 31 * 86400)->prune(30));
+	}
+
+	public function testResend(): void
+	{
+		$now = time();
+		$config = self::CONFIG;
+		$config['mail']['max_attempts'] = 2;
+		$id = $this->givenUp($config, $now);
+		$this->transport->fail = true;
+		self::assertSame([0, 1], $this->mailer($config, $now)->retry());
+		self::assertSame([0, 0], $this->mailer($config, $now)->retry(), 'given up on');
+
+		// Still failing a day later: it gets a new set of attempts, and its 2 days start again
+		$later = $now + 86400;
+		self::assertFalse($this->mailer($config, $later)->resend($id));
+		self::assertSame(1, $this->row($id)['attempts']);
+		self::assertSame([0, 1], $this->mailer($config, $later)->retry());
+		$this->mailer($config, $now + 2 * 86400 + 60)->prune(30);
+		self::assertStringContainsString('42', $this->row($id)['body_text']);
+
+		$this->transport->fail = false;
+		self::assertTrue($this->mailer($config, $later)->resend($id));
+		self::assertStringContainsString('42', $this->transport->sent[0]->getTextBody());
+		self::assertSame(['sent', ''], [$this->row($id)['status'], $this->row($id)['body_text']]);
+
+		self::assertFalse($this->mailer($config, $later)->resend($id), 'already sent');
+		self::assertFalse($this->mailer($config, $later)->resend(0), 'no such message');
+		self::assertCount(1, $this->transport->sent);
+	}
+
+	public function testALastAttemptThatWasCutOffKeepsItsTextForAFewDays(): void
+	{
+		$now = time();
+		$id = self::$db->insert('email_messages', ['to_email' => 'x@example.com', 'subject' => 'Hi', 'body_text' => 'secret',
+			'status' => 'sending', 'attempts' => 5, 'locked_at' => gmdate('Y-m-d H:i:s', $now), 'created_at' => gmdate('Y-m-d H:i:s', $now)]);
+		self::assertFalse($this->mailer(self::CONFIG, $now)->resend($id), 'still being sent');
+		foreach ([[3600, 'secret'], [2 * 86400 + 1, '']] as [$after, $text]) {
+			$this->mailer(self::CONFIG, $now + $after)->retry();
+			$this->mailer(self::CONFIG, $now + $after)->prune(30);
+			self::assertSame(['failed', $text], [$this->row($id)['status'], $this->row($id)['body_text']]);
+		}
+		self::assertCount(0, $this->transport->sent);
 	}
 
 	public function testKeepBodies(): void
@@ -503,6 +561,7 @@ final class MailerTest extends TestCase
 		$sent = $this->mailer($config)->send('sam@example.com', 'Your code', 'hello', $vars);
 		$this->transport->fail = true;
 		$failed = $this->mailer($config)->send('sam@example.com', 'Your code', 'hello', $vars);
+		$this->mailer($config, time() + 10 * 86400)->prune(30);
 		foreach ([$sent => 'sent', $failed => 'failed'] as $id => $status) {
 			$row = $this->row($id);
 			self::assertSame($status, $row['status']);
@@ -519,7 +578,8 @@ final class MailerTest extends TestCase
 		self::assertSame(ROOT.'/storage/mail', $defaults['dev_folder']);
 		self::assertSame('prod', $defaults['env']);
 		foreach ([['table' => 'x; DROP'], ['views' => '../x'], ['layout' => '/etc/x'], ['max_attempts' => 0],
-			['max_attempts' => '5'], ['keep_bodies' => 'false'], ['from_name' => "A\r\nBcc: x@example.com"]] as $bad) {
+			['max_attempts' => '5'], ['keep_bodies' => 'false'],
+			['keep_failed_days' => 0], ['keep_failed_days' => -1], ['keep_failed_days' => '2'], ['keep_failed_days' => 1.5], ['keep_failed_days' => null], ['from_name' => "A\r\nBcc: x@example.com"]] as $bad) {
 			try {
 				Settings::fromConfig(['mail' => $bad]);
 				self::fail('accepted '.json_encode($bad));

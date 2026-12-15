@@ -1,5 +1,6 @@
 <?php
-//Sends emails that couldn't be sent straight away, and deletes old ones.
+//Sends emails that couldn't be sent straight away, deletes old ones, and clears the text of
+//ones given up on more than keep_failed_days ago.
 //Copy to jobs/send_email.php and run it every few minutes from cron:
 //  */5 * * * * cd /var/www/example && vendor/bin/pooch-job send_email
 class SendEmailJob extends ApplicationController{

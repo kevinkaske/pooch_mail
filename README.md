@@ -9,8 +9,9 @@ Email for [Pooch](https://github.com/kevinkaske/pooch) apps.
   requests or jobs at once.
 - Without SMTP settings, development writes messages to `storage/mail/` so you can read them, and production keeps them
   waiting until email is set up.
-- A message's text is cleared from the table as soon as it's sent or given up on, since it can hold sign-in or reset links.
-  What's left (who it went to, the subject, status and times) is deleted after 30 days.
+- A message's text is cleared from the table as soon as it's sent, since it can hold sign-in or reset links. One that's given
+  up on keeps its text for 2 days, so you can resend it. What's left (who it went to, the subject, status and times) is
+  deleted after 30 days.
 
 Requires PHP 8.3+, Pooch 1.6+ and MySQL.
 
@@ -65,7 +66,8 @@ All settings, with their defaults:
 | `views` | `emails` | Templates are in `views/emails/`. |
 | `layout` | `_layout` | HTML messages are wrapped in `views/emails/_layout.html.php`, if it exists. `''` for none. |
 | `max_attempts` | `5` | Tries before a message is given up on. |
-| `keep_bodies` | `false` | `true` keeps the text of messages after they're sent or given up on. See [What's kept](#whats-kept). |
+| `keep_failed_days` | `2` | Days a message that was given up on keeps its text after its last attempt. At least 1. See [What's kept](#whats-kept). |
+| `keep_bodies` | `false` | `true` keeps the text of every message until it's pruned. See [What's kept](#whats-kept). |
 | `dev_folder` | `storage/mail` in the app | Where development writes messages when there's no `dsn`. |
 
 In development, add `/storage/` to your `.gitignore`.
@@ -78,7 +80,7 @@ Copy `setup/20260101000000_create_email_messages.php` into your `migrations/` fo
 ### 3. The retry job
 
 Copy `setup/jobs/send_email.php` to `jobs/`, and run it every few minutes from cron. It sends messages that couldn't be sent
-straight away, and deletes messages older than 30 days:
+straight away, deletes messages older than 30 days, and clears the text of ones that were given up on:
 
 ```shell
 */5 * * * * cd /var/www/example && vendor/bin/pooch-job send_email
@@ -145,19 +147,44 @@ $mailer = new PoochMail\Mailer($db, $config);
 
 ### What's kept
 
-A message's text is saved only so it can be tried again. The update that marks a message sent, or failed with no attempts
-left, also empties `body_text` and sets `body_html` to `NULL`. The address, subject, status, attempts and times stay until
-`prune()` deletes the row. Subjects are kept, so don't put sign-in codes or other secrets in them.
+A message's text (`body_text` and `body_html`) can hold sign-in and password reset links, so it's kept only as long as it's
+needed:
 
-If you need a copy of what was sent, set `'keep_bodies' => true`. Anyone who can read the table, or a backup of it, can
-then read every message until it's pruned, and use any sign-in or password reset link in it that still works. Don't turn it
-on in an app that emails such links.
+- **Sent:** cleared by the same update that marks the message sent.
+- **Still being tried:** kept, since the next attempt needs it.
+- **Given up on** (`failed`, with no attempts left): kept for 2 days after the last attempt, so you can
+  [resend it](#messages-that-were-given-up-on), then cleared by `prune()`, which the job runs. Change the 2 days with
+  `keep_failed_days`.
 
-A message given up on can't be sent again once its text is cleared, even if you raise `max_attempts`. If a message
-holds the only copy of something, such as a gift card code your app stores only as a hash, make sure your app can issue a new
-one: with the job running every 5 minutes, a mail server that's down for half an hour can use up all 5 attempts.
+The address, subject, status, attempts and times stay until `prune()` deletes the row. Subjects are kept, so don't put
+sign-in codes or other secrets in them.
+
+While a message has its text, anyone who can read the table, or a backup of it, can use any link in it that still works. Make
+sign-in and reset links expire well before `keep_failed_days` is up.
+
+If you need a copy of everything that was sent, set `'keep_bodies' => true`. The text of every message then stays until it's
+pruned, with the same risk for all that time. Don't turn it on in an app that emails sign-in links.
 
 In development, the files in `storage/mail/` keep the full text, and nothing deletes them.
+
+### Messages that were given up on
+
+With the job running every 5 minutes, a mail server that's down for half an hour can use up all 5 attempts. Once it's
+working again, `resend($id)` sends a message that was given up on, with a new set of attempts. To resend all that still have
+their text (use your own `max_attempts` for the 5):
+
+```php
+$rows = $this->db->rawQuery("SELECT id FROM email_messages WHERE status = 'failed' AND attempts >= 5 AND body_text <> ''");
+foreach($rows as $row){
+	$this->mailer()->resend($row['id']);
+}
+```
+
+Links in an old message may have expired. If `last_error` says the last attempt stopped before it finished, the message may
+already have arrived.
+
+Once its text is cleared, a message can't be sent again. If your emails hold the only copy of something, such as a gift card
+code your app stores only as a hash, watch for `failed` messages, and resend them or issue a new code within those 2 days.
 
 ## Templates
 
@@ -194,8 +221,9 @@ ignore `<style>`, so use inline styles. Links need full addresses: use `appUrl()
 | `queue($to, $subject, $template, $vars)` | Renders and saves a message without sending it, for saving it inside a transaction. Returns its id. |
 | `render($template, $vars)` | The plain text and HTML (or `null`), without saving or sending. Handy for previews and tests. Pass `subject` in `$vars` if the templates show it. |
 | `deliver($id)` | Tries one saved message now. `true` when it was sent. |
+| `resend($id)` | Tries a message that was given up on again, with a new set of attempts. `true` when it was sent. Never sends one that was already sent or whose text was cleared. |
 | `retry($limit = 100)` | Tries every waiting or failed message with attempts left. Returns `[sent, failed]`. A negative limit throws. |
-| `prune($days = 30)` | Deletes messages sent, or given up on, more than `$days` days ago, counted from the last attempt. Returns how many. Negative days throw. |
+| `prune($days = 30)` | Deletes messages sent, or given up on, more than `$days` days ago, counted from the last attempt. Returns how many. Negative days throw. Also clears the text of messages given up on more than `keep_failed_days` ago. |
 | `isConfigured()` | `true` when `from` and `dsn` are set. |
 
 The table's `status` is `pending` (waiting to be sent), `sending`, `sent` or `failed`, with the number of `attempts`

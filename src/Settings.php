@@ -30,7 +30,9 @@ final class Settings
 		'layout' => '_layout',
 		// How many times a message is tried before it's given up on
 		'max_attempts' => 5,
-		// Keep the text of messages that were sent or given up on. They can hold live sign-in links
+		// How many days a message that was given up on keeps its text after its last attempt, to resend() it
+		'keep_failed_days' => 2,
+		// Keep the text of every message until it's pruned. Messages can hold live sign-in links
 		'keep_bodies' => false,
 		// Without a DSN in development, messages are written here instead of sent
 		'dev_folder' => null,
@@ -62,6 +64,9 @@ final class Settings
 		$attempts = $settings['max_attempts'];
 		if (!is_int($attempts) || $attempts < 1 || $attempts > 100) {
 			throw new InvalidArgumentException('mail max_attempts must be a whole number from 1 to 100.');
+		}
+		if (!is_int($settings['keep_failed_days']) || $settings['keep_failed_days'] < 1) {
+			throw new InvalidArgumentException('mail keep_failed_days must be a whole number of days, at least 1.');
 		}
 		if (!is_bool($settings['keep_bodies'])) {
 			throw new InvalidArgumentException('mail keep_bodies must be true or false.');

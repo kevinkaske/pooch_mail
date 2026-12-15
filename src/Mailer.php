@@ -26,8 +26,9 @@ use Throwable;
  * queue() saves a message without sending it, so it can be saved in the same database
  * transaction as the change it's about, and sent with deliver() after the commit.
  *
- * A message's text is cleared once it's sent or given up on, since it can hold sign-in
- * links, unless keep_bodies is on.
+ * A message's text can hold sign-in links, so it's cleared once the message is sent, or
+ * keep_failed_days after the last attempt if it's given up on (until then, resend() can
+ * send it), unless keep_bodies is on.
  *
  * Each try first claims the message in the table, so a message is never sent by two
  * requests or jobs at once.
@@ -43,6 +44,7 @@ final class Mailer
 
 	/** A message whose text was cleared. One waiting to be sent always has text: render() ends it with a line break */
 	private const CLEARED = '(body_text = \'\' AND body_html IS NULL)';
+	private const CLEAR = 'body_text = \'\', body_html = NULL';
 
 	/** @var array<string,mixed> */
 	private array $settings;
@@ -167,6 +169,21 @@ final class Mailer
 	}
 
 	/**
+	 * Try a message that was given up on again, with a new set of attempts: once now, and if that
+	 * fails, from retry() as usual. Returns true when it was sent now. Returns false for a message
+	 * that was already sent or whose text has been cleared; those are never sent again.
+	 *
+	 * Check last_error first: if the last attempt stopped before it finished, the message may
+	 * already have arrived.
+	 */
+	public function resend(int $id): bool
+	{
+		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, attempts = 0, locked_at = NULL WHERE id = ? AND status = ? AND attempts >= ? AND NOT '.self::CLEARED,
+			['pending', $id, 'failed', $this->settings['max_attempts']]);
+		return $this->deliver($id);
+	}
+
+	/**
 	 * Try every message that is waiting or failed (oldest first, at most $limit). Run it from
 	 * the send_email job every few minutes. Returns [sent, failed]. Also gives up on messages
 	 * whose last attempt never finished.
@@ -179,7 +196,7 @@ final class Mailer
 			throw new InvalidArgumentException('The retry limit can\'t be negative.');
 		}
 		// locked_at stays, so prune() counts from that attempt
-		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, last_error = ?'.$this->clearBodies().' WHERE status = ? AND attempts >= ? AND locked_at < ?',
+		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, last_error = ? WHERE status = ? AND attempts >= ? AND locked_at < ?',
 			['failed', 'The last attempt stopped before it finished, so the message may or may not have been sent.',
 				'sending', $this->settings['max_attempts'], $this->timestamp($this->now() - self::STALE_AFTER)]);
 
@@ -199,17 +216,20 @@ final class Mailer
 	}
 
 	/**
-	 * Delete messages sent, or last tried before being given up on, more than $days days ago. What's
-	 * left of them by then is who was sent what and when (and the text, with keep_bodies).
-	 * Returns how many were deleted.
+	 * Delete messages sent, or last tried before being given up on, more than $days days ago.
+	 * Returns how many were deleted. Also clears the text of messages given up on whose last
+	 * attempt was more than keep_failed_days ago, so run it at least daily.
 	 */
 	public function prune(int $days = 30): int
 	{
 		if ($days < 0) {
 			throw new InvalidArgumentException('The number of days to keep messages can\'t be negative.');
 		}
-		// No further back than 1970, so a huge number can't overflow
-		$before = $this->timestamp($this->now() - min($days, intdiv($this->now(), 86400)) * 86400);
+		if (!$this->settings['keep_bodies']) {
+			$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET '.self::CLEAR.' WHERE status = ? AND attempts >= ? AND COALESCE(locked_at, created_at) < ?',
+				['failed', $this->settings['max_attempts'], $this->daysAgo($this->settings['keep_failed_days'])]);
+		}
+		$before = $this->daysAgo($days);
 		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND (attempts >= ? OR '.self::CLEARED.') AND COALESCE(locked_at, created_at) < ?)',
 			['sent', $before, 'failed', $this->settings['max_attempts'], $before]);
 		return (int) $this->db->count;
@@ -253,14 +273,13 @@ final class Mailer
 				}
 				(new SymfonyMailer($this->transport ?? Transport::fromDsn($this->settings['dsn'])))->send($email);
 			}
-			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, sent_at = ?, last_error = NULL, locked_at = NULL'.$this->clearBodies().' WHERE id = ?',
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, sent_at = ?, last_error = NULL, locked_at = NULL'.($this->settings['keep_bodies'] ? '' : ', '.self::CLEAR).' WHERE id = ?',
 				['sent', $this->timestamp(), $id]);
 			return true;
 		} catch (Throwable $e) {
 			error_log('pooch_mail: email '.$id.' to '.$message['to_email'].' failed (attempt '.$message['attempts'].'): '.$e->getMessage());
 			// locked_at stays as the time of the last attempt, for prune()
-			$givenUp = $message['attempts'] >= $this->settings['max_attempts'];
-			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ?'.($givenUp ? $this->clearBodies() : '').' WHERE id = ?',
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ? WHERE id = ?',
 				['failed', substr($e->getMessage(), 0, 2000), $id]);
 			return false;
 		}
@@ -269,7 +288,7 @@ final class Mailer
 	/**
 	 * The condition for a message that may be tried now: waiting or failed with attempts left,
 	 * or stuck "sending" for longer than STALE_AFTER. Never one whose text was cleared: raising
-	 * max_attempts would otherwise send messages already given up on, blank.
+	 * max_attempts, or resend(), would otherwise send it blank.
 	 *
 	 * @return array{string,list<mixed>}
 	 */
@@ -277,12 +296,6 @@ final class Mailer
 	{
 		return ['attempts < ? AND (status IN (?, ?) OR (status = ? AND locked_at < ?)) AND NOT '.self::CLEARED,
 			[$this->settings['max_attempts'], 'pending', 'failed', 'sending', $this->timestamp($this->now() - self::STALE_AFTER)]];
-	}
-
-	/** Added to the SET of an update that finishes with a message */
-	private function clearBodies(): string
-	{
-		return $this->settings['keep_bodies'] ? '' : ', body_text = \'\', body_html = NULL';
 	}
 
 	/** Development without a DSN: save the message where you can open it */
@@ -310,6 +323,12 @@ final class Mailer
 	private function now(): int
 	{
 		return ($this->clock)();
+	}
+
+	/** No further back than 1970, so a huge number can't overflow */
+	private function daysAgo(int $days): string
+	{
+		return $this->timestamp($this->now() - min($days, intdiv($this->now(), 86400)) * 86400);
 	}
 
 	/** Times are stored in UTC */

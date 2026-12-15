@@ -5,28 +5,34 @@ What changed in each release of pooch_mail.
 ## Unreleased
 
 ### Security
-- A message's text (`body_text` and `body_html`) is cleared as soon as it's sent or given up on. It used to stay in the table
-  for 30 days, so anyone who could read the table or a backup could use the sign-in and password reset links in it. The
-  address, subject, status, attempts and times are kept as before.
+- A message's text (`body_text` and `body_html`) is cleared as soon as it's sent, and 2 days after the last attempt if it's
+  given up on. It used to stay in the table for 30 days, so anyone who could read the table or a backup could use the sign-in
+  and password reset links in it. The address, subject, status, attempts and times are kept as before.
 
 ### Added
-- The `keep_bodies` setting, off by default, keeps the text for apps that need a copy of what was sent. The README explains
-  the risk.
+- `resend($id)` tries a message that was given up on again, with a new set of attempts, while it still has its text.
+- The `keep_failed_days` setting: how many days a message that was given up on keeps its text. 2 by default, at least 1.
+- The `keep_bodies` setting, off by default, keeps the text of every message until it's pruned, for apps that need a copy of
+  what was sent. The README explains the risk.
 
 ### Changed
-- A message that was given up on isn't tried again if you raise `max_attempts` later, since its text is gone. If your app
-  emails something it can't show again, such as a code it stores only as a hash, make sure it can issue a new one.
+- `prune()` also clears the text of messages given up on more than `keep_failed_days` ago. The `send_email` job already runs
+  it; if your app doesn't, run it at least daily.
+- A message whose text was cleared is never sent, even if you raise `max_attempts`. If your app emails something it can't show
+  again, such as a code it stores only as a hash, resend the message or issue a new code within those 2 days.
 
 ### Upgrading
-There's no change to the table, but messages already in it keep their text until you clear it. Once the new version is
-running, run this once (change the table name, or the 5, if you set `table` or `max_attempts`):
+There's no change to the table, but messages already sent keep their text until you clear it. Once the new version is
+running, run this once (change the table name, the 5 or the 2 if you set `table`, `max_attempts` or `keep_failed_days`):
 
 ```sql
 UPDATE email_messages SET body_text = '', body_html = NULL
-WHERE status = 'sent' OR (status = 'failed' AND attempts >= 5);
+WHERE status = 'sent'
+   OR (status = 'failed' AND attempts >= 5 AND COALESCE(locked_at, created_at) < UTC_TIMESTAMP() - INTERVAL 2 DAY);
 ```
 
-Don't clear other failed messages: they're still being retried and need their text. Backups made before this still hold it.
+Don't clear other failed messages: they're still being retried, or can still be resent. Backups made before this still hold
+the text.
 
 ## [0.3.0] - 2026-12-14
 
