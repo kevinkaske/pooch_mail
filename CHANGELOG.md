@@ -3,6 +3,9 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
+Nothing yet.
+
+## [0.3.0] - 2026-12-14
 
 ### Changed
 - `retry()` and `prune()` throw `InvalidArgumentException` for a negative number. `retry(0)` sends nothing; it used to send
@@ -40,5 +43,6 @@ The first release.
 - `prune()` deletes old messages, which hold their full text.
 - `PoochMail\SendsMail` for controllers and jobs, and a migration, job and example templates in `setup/`.
 
+[0.3.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.3.0
 [0.2.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.2.0
 [0.1.0]: https://github.com/kevinkaske/pooch_mail/releases/tag/v0.1.0
