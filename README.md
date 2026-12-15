@@ -106,8 +106,8 @@ class AccountsController extends ApplicationController{
 ```
 
 `send()` renders the message, saves it and sends it, then returns its id. A delivery problem doesn't throw: the message is
-kept and the job tries it again. A mistake in your code does throw `InvalidArgumentException`: an invalid address, an empty
-subject, or a missing template. Nothing is saved then.
+kept and the job tries it again. A mistake in your code does throw `InvalidArgumentException`: an invalid address, a subject
+that's empty or over 255 characters, or a missing template. Nothing is saved then.
 
 Each message goes to one address. To send to several people, call `send()` for each.
 
@@ -174,15 +174,15 @@ ignore `<style>`, so use inline styles. Links need full addresses: use `appUrl()
 | --- | --- |
 | `send($to, $subject, $template, $vars)` | Renders, saves and sends a message. Returns its id. |
 | `queue($to, $subject, $template, $vars)` | Renders and saves a message without sending it, for saving it inside a transaction. Returns its id. |
-| `render($template, $vars)` | The plain text and HTML (or `null`), without saving or sending. Handy for previews and tests. |
+| `render($template, $vars)` | The plain text and HTML (or `null`), without saving or sending. Handy for previews and tests. Pass `subject` in `$vars` if the templates show it. |
 | `deliver($id)` | Tries one saved message now. `true` when it was sent. |
-| `retry($limit = 100)` | Tries every waiting or failed message with attempts left. Returns `[sent, failed]`. |
-| `prune($days = 30)` | Deletes messages sent, or given up on, more than `$days` days ago. Returns how many. |
+| `retry($limit = 100)` | Tries every waiting or failed message with attempts left. Returns `[sent, failed]`. A negative limit throws. |
+| `prune($days = 30)` | Deletes messages sent, or given up on, more than `$days` days ago, counted from the last attempt. Returns how many. Negative days throw. |
 | `isConfigured()` | `true` when `from` and `dsn` are set. |
 
 The table's `status` is `pending` (waiting to be sent), `sending`, `sent` or `failed`, with the number of `attempts`
-and the `last_error`. A message stuck in `sending` for 15 minutes (its request or job stopped) is tried again. Times
-are in UTC.
+and the `last_error`. A message stuck in `sending` for 15 minutes (its request or job stopped) is tried again, or
+marked `failed` if that was its last attempt. `locked_at` is when the last unsuccessful attempt started. Times are in UTC.
 
 ## Development
 

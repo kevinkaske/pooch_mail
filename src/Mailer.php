@@ -34,6 +34,10 @@ final class Mailer
 	/** A message stuck "sending" this long (its process died) can be tried again. */
 	public const STALE_AFTER = 900;
 
+	/** The longest address and subject the table holds, in characters */
+	private const MAX_ADDRESS = 320;
+	private const MAX_SUBJECT = 255;
+
 	/** @var array<string,mixed> */
 	private array $settings;
 	private Closure $clock;
@@ -91,29 +95,30 @@ final class Mailer
 		} catch (Throwable) {
 			throw new InvalidArgumentException('Not an email address: '.$to);
 		}
+		if (mb_strlen($to, 'UTF-8') > self::MAX_ADDRESS) {
+			throw new InvalidArgumentException('An email address can be at most '.self::MAX_ADDRESS.' characters.');
+		}
 		$subject = trim(preg_replace('/[\r\n\t]+/', ' ', $subject));
 		if ($subject === '') {
 			throw new InvalidArgumentException('An email needs a subject.');
 		}
+		if (mb_strlen($subject, 'UTF-8') > self::MAX_SUBJECT) {
+			throw new InvalidArgumentException('An email subject can be at most '.self::MAX_SUBJECT.' characters.');
+		}
 		[$text, $html] = $this->render($template, ['subject' => $subject] + $vars);
 
-		$id = $this->db->insert($this->settings['table'], [
-			'to_email' => $to,
-			'subject' => $subject,
-			'body_text' => $text,
-			'body_html' => $html,
-			'status' => 'pending',
-			'attempts' => 0,
-			'created_at' => $this->timestamp(),
-		]);
-		if (!$id) {
+		// Not $this->db->insert(): when that throws, MysqliDb keeps its values and breaks the next query
+		$this->db->rawQuery('INSERT INTO `'.$this->settings['table'].'` (to_email, subject, body_text, body_html, status, attempts, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+			[$to, $subject, $text, $html, 'pending', 0, $this->timestamp()]);
+		if ((int) $this->db->count !== 1) {
 			throw new RuntimeException('Could not save the email: '.$this->db->getLastError());
 		}
-		return (int) $id;
+		return (int) $this->db->getInsertId();
 	}
 
 	/**
 	 * The plain text and HTML (or null) of a message, without saving or sending it.
+	 * $subject is empty in the templates unless $vars has one.
 	 *
 	 * @return array{string,string|null}
 	 */
@@ -122,6 +127,7 @@ final class Mailer
 		if (!isSafeViewPath($template)) {
 			throw new InvalidArgumentException('Not a template name: '.$template.'. Use a name like "welcome" or "orders/shipped".');
 		}
+		$vars += ['subject' => ''];
 		$dir = ROOT.'/views/'.$this->settings['views'].'/';
 		if (!is_file($dir.$template.'.text.php')) {
 			throw new InvalidArgumentException('Missing email template views/'.$this->settings['views'].'/'.$template.'.text.php');
@@ -156,14 +162,23 @@ final class Mailer
 
 	/**
 	 * Try every message that is waiting or failed (oldest first, at most $limit). Run it from
-	 * the send_email job every few minutes. Returns [sent, failed].
+	 * the send_email job every few minutes. Returns [sent, failed]. Also gives up on messages
+	 * whose last attempt never finished.
 	 *
 	 * @return array{int,int}
 	 */
 	public function retry(int $limit = 100): array
 	{
+		if ($limit < 0) {
+			throw new InvalidArgumentException('The retry limit can\'t be negative.');
+		}
+		// locked_at stays, so prune() counts from that attempt
+		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, last_error = ? WHERE status = ? AND attempts >= ? AND locked_at < ?',
+			['failed', 'The last attempt stopped before it finished, so the message may or may not have been sent.',
+				'sending', $this->settings['max_attempts'], $this->timestamp($this->now() - self::STALE_AFTER)]);
+
 		[$where, $params] = $this->triable();
-		$rows = $this->db->rawQuery('SELECT id FROM `'.$this->settings['table'].'` WHERE '.$where.' ORDER BY id LIMIT '.max(1, $limit), $params);
+		$rows = $this->db->rawQuery('SELECT id FROM `'.$this->settings['table'].'` WHERE '.$where.' ORDER BY id LIMIT '.$limit, $params);
 		$sent = 0;
 		$failed = 0;
 		foreach ((array) $rows as $row) {
@@ -178,14 +193,18 @@ final class Mailer
 	}
 
 	/**
-	 * Delete messages sent, or given up on, more than $days days ago. Messages keep their full
+	 * Delete messages sent, or last tried before being given up on, more than $days days ago. Messages keep their full
 	 * text, including any sign-in or password reset links, so don't keep them longer than you
 	 * need. Returns how many were deleted.
 	 */
 	public function prune(int $days = 30): int
 	{
-		$before = $this->timestamp($this->now() - max(0, $days) * 86400);
-		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND attempts >= ? AND created_at < ?)',
+		if ($days < 0) {
+			throw new InvalidArgumentException('The number of days to keep messages can\'t be negative.');
+		}
+		// No further back than 1970, so a huge number can't overflow
+		$before = $this->timestamp($this->now() - min($days, intdiv($this->now(), 86400)) * 86400);
+		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND attempts >= ? AND COALESCE(locked_at, created_at) < ?)',
 			['sent', $before, 'failed', $this->settings['max_attempts'], $before]);
 		return (int) $this->db->count;
 	}
@@ -233,7 +252,8 @@ final class Mailer
 			return true;
 		} catch (Throwable $e) {
 			error_log('pooch_mail: email '.$id.' to '.$message['to_email'].' failed (attempt '.$message['attempts'].'): '.$e->getMessage());
-			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ?, locked_at = NULL WHERE id = ?',
+			// locked_at stays as the time of the last attempt, for prune()
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ? WHERE id = ?',
 				['failed', substr($e->getMessage(), 0, 2000), $id]);
 			return false;
 		}
@@ -260,9 +280,16 @@ final class Mailer
 		}
 		$name = $dir.'/'.gmdate('Ymd-His', $this->now()).'-'.(int) $message['id'];
 		$from = $this->settings['from'] !== '' ? $this->settings['from'] : '(no from address set)';
-		file_put_contents($name.'.txt', 'From: '.$from."\nTo: ".$message['to_email']."\nSubject: ".$message['subject']."\n\n".$message['body_text']);
+		self::write($name.'.txt', 'From: '.$from."\nTo: ".$message['to_email']."\nSubject: ".$message['subject']."\n\n".$message['body_text']);
 		if ($message['body_html'] !== null) {
-			file_put_contents($name.'.html', $message['body_html']);
+			self::write($name.'.html', $message['body_html']);
+		}
+	}
+
+	private static function write(string $file, string $contents): void
+	{
+		if (@file_put_contents($file, $contents) !== strlen($contents)) {
+			throw new RuntimeException('Could not write '.$file.': '.(error_get_last()['message'] ?? 'unknown error'));
 		}
 	}
 

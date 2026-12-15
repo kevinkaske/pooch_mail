@@ -3,7 +3,22 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
-Nothing yet.
+
+### Changed
+- `retry()` and `prune()` throw `InvalidArgumentException` for a negative number. `retry(0)` sends nothing; it used to send
+  one message.
+
+### Fixed
+- In development, a message that couldn't be written to `storage/mail/` was marked sent. It's now kept as failed and tried
+  again.
+- `prune()` with a negative number deleted recent messages, and with a huge one it threw a `TypeError`.
+- A message whose last attempt was cut off stayed `sending` forever. `retry()` now marks it `failed` after 15 minutes, so
+  `prune()` can delete it later.
+- `prune()` counted a message that was given up on from when it was created, so it could be deleted straight after its last
+  attempt. It now counts from that attempt. `locked_at` is kept on failed messages for this; no migration is needed.
+- `render()` without a `subject` warned about an undefined variable in the layout.
+- A subject over 255 characters, or an address over 320, throws `InvalidArgumentException` before anything is saved.
+- A message the database refused to save broke the next query on the same connection.
 
 ## [0.2.0] - 2026-12-14
 

@@ -301,6 +301,139 @@ final class MailerTest extends TestCase
 		self::assertSame(['old still retrying', 'old waiting', 'recent sent'], array_column(self::$db->rawQuery('SELECT subject FROM email_messages ORDER BY subject'), 'subject'));
 	}
 
+	public function testDevelopmentWriteFailuresAreKeptAndRetried(): void
+	{
+		$config = ['env' => 'dev', 'mail' => []];
+		$id = $this->mailer($config, 1800000000, false)->queue('x@example.com', 'Your code', 'hello', ['name' => 'Sam', 'code' => '7']);
+		// A folder where the HTML file should go makes the write fail, even as root
+		$blocked = $this->folder.'/'.gmdate('Ymd-His', 1800000000).'-'.$id.'.html';
+		mkdir($blocked, 0755, true);
+		try {
+			self::assertFalse($this->mailer($config, 1800000000, false)->deliver($id));
+		} finally {
+			rmdir($blocked);
+		}
+		$row = $this->row($id);
+		self::assertSame('failed', $row['status']);
+		self::assertNull($row['sent_at']);
+		self::assertStringContainsString('Could not write', $row['last_error']);
+
+		self::assertSame([1, 0], $this->mailer($config, 1800000000, false)->retry());
+		self::assertFileExists($blocked);
+	}
+
+	public function testRetryLimit(): void
+	{
+		foreach (['One', 'Two'] as $subject) {
+			$this->mailer()->queue('x@example.com', $subject, 'plain');
+		}
+		self::assertSame([0, 0], $this->mailer()->retry(0));
+		try {
+			$this->mailer()->retry(-1);
+			self::fail('accepted a negative limit');
+		} catch (InvalidArgumentException) {
+			self::assertCount(0, $this->transport->sent);
+		}
+		self::assertSame([1, 0], $this->mailer()->retry(1));
+		self::assertSame('One', $this->transport->sent[0]->getSubject());
+	}
+
+	public function testPruneRejectsNegativeDaysAndAllowsHugeOnes(): void
+	{
+		$id = $this->mailer(self::CONFIG, time() - 60)->send('x@example.com', 'Hello', 'plain');
+		try {
+			$this->mailer()->prune(-1);
+			self::fail('accepted negative days');
+		} catch (InvalidArgumentException) {
+			self::assertSame('sent', $this->row($id)['status']);
+		}
+		self::assertSame(0, $this->mailer()->prune(PHP_INT_MAX));
+		self::assertSame(1, $this->mailer()->prune(0));
+	}
+
+	public function testAMessageStuckOnItsLastAttemptIsGivenUpOn(): void
+	{
+		$now = time();
+		$claimed = fn (int $ago): int => self::$db->insert('email_messages', ['to_email' => 'x@example.com', 'subject' => 'Hi', 'body_text' => 'Hi',
+			'status' => 'sending', 'attempts' => 5, 'locked_at' => gmdate('Y-m-d H:i:s', $now - $ago), 'created_at' => gmdate('Y-m-d H:i:s', $now - $ago)]);
+		$stuck = $claimed(Mailer::STALE_AFTER + 60);
+		$active = $claimed(60);
+
+		self::assertSame([0, 0], $this->mailer(self::CONFIG, $now)->retry());
+		self::assertCount(0, $this->transport->sent);
+		self::assertSame('failed', $this->row($stuck)['status']);
+		self::assertStringContainsString('stopped', $this->row($stuck)['last_error']);
+		self::assertSame('sending', $this->row($active)['status'], 'still being sent');
+
+		self::assertSame(0, $this->mailer(self::CONFIG, $now)->prune(30));
+		self::assertSame(1, $this->mailer(self::CONFIG, $now + 31 * 86400)->prune(30));
+	}
+
+	public function testPruneCountsFromTheLastAttempt(): void
+	{
+		$now = time();
+		$id = self::$db->insert('email_messages', ['to_email' => 'x@example.com', 'subject' => 'Hi', 'body_text' => 'Hi',
+			'status' => 'failed', 'attempts' => 4, 'created_at' => gmdate('Y-m-d H:i:s', $now - 40 * 86400)]);
+		$this->transport->fail = true;
+		self::assertSame([0, 1], $this->mailer(self::CONFIG, $now)->retry());
+		self::assertSame(0, $this->mailer(self::CONFIG, $now)->prune(30));
+		self::assertSame('failed', $this->row($id)['status']);
+		self::assertSame(0, $this->mailer(self::CONFIG, $now + 29 * 86400)->prune(30));
+		self::assertSame(1, $this->mailer(self::CONFIG, $now + 31 * 86400)->prune(30));
+	}
+
+	public function testRenderWithoutASubject(): void
+	{
+		$warnings = [];
+		set_error_handler(function (int $level, string $message) use (&$warnings): bool {
+			$warnings[] = $message;
+			return true;
+		});
+		try {
+			[, $html] = $this->mailer()->render('hello', ['name' => 'Sam', 'code' => '7']);
+			[, $titled] = $this->mailer()->render('hello', ['name' => 'Sam', 'code' => '7', 'subject' => 'Your code']);
+		} finally {
+			restore_error_handler();
+		}
+		self::assertSame([], $warnings);
+		self::assertStringContainsString('<title></title>', $html);
+		self::assertStringContainsString('<title>Your code</title>', $titled);
+	}
+
+	public function testTooLongForTheTable(): void
+	{
+		$id = $this->mailer()->queue('a@example.com', str_repeat('é', 255), 'plain');
+		self::assertSame(str_repeat('é', 255), $this->row($id)['subject']);
+		$address = 'a@'.implode('.', array_fill(0, 6, str_repeat('b', 60))).'.com';
+		foreach ([['a@example.com', str_repeat('é', 256)], [$address, 'Hi']] as [$to, $subject]) {
+			try {
+				$this->mailer()->queue($to, $subject, 'plain');
+				self::fail('accepted '.$to.' '.$subject);
+			} catch (InvalidArgumentException) {
+				self::assertSame(1, (int) self::$db->getValue('email_messages', 'COUNT(*)'));
+			}
+		}
+	}
+
+	public function testAFailedSaveLeavesTheConnectionUsable(): void
+	{
+		// PHP's default, which apps run with: database errors are exceptions
+		mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+		try {
+			try {
+				// MySQL refuses text that isn't UTF-8
+				$this->mailer()->queue('a@example.com', 'Hi', 'hello', ['name' => "\xff", 'code' => '7']);
+				self::fail('saved text that is not UTF-8');
+			} catch (\mysqli_sql_exception) {
+			}
+			$id = $this->mailer()->queue('a@example.com', 'Hi', 'plain');
+			self::assertSame('pending', $this->row($id)['status']);
+			self::assertSame(1, (int) self::$db->getValue('email_messages', 'COUNT(*)'));
+		} finally {
+			mysqli_report(MYSQLI_REPORT_OFF);
+		}
+	}
+
 	public function testSettings(): void
 	{
 		$defaults = Settings::fromConfig([]);
