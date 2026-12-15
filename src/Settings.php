@@ -30,6 +30,8 @@ final class Settings
 		'layout' => '_layout',
 		// How many times a message is tried before it's given up on
 		'max_attempts' => 5,
+		// Keep the text of messages that were sent or given up on. They can hold live sign-in links
+		'keep_bodies' => false,
 		// Without a DSN in development, messages are written here instead of sent
 		'dev_folder' => null,
 	];
@@ -60,6 +62,9 @@ final class Settings
 		$attempts = $settings['max_attempts'];
 		if (!is_int($attempts) || $attempts < 1 || $attempts > 100) {
 			throw new InvalidArgumentException('mail max_attempts must be a whole number from 1 to 100.');
+		}
+		if (!is_bool($settings['keep_bodies'])) {
+			throw new InvalidArgumentException('mail keep_bodies must be true or false.');
 		}
 		$settings['dev_folder'] = (string) ($settings['dev_folder'] ?? (defined('ROOT') ? ROOT.'/storage/mail' : sys_get_temp_dir().'/pooch_mail'));
 		return $settings;

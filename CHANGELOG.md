@@ -3,7 +3,30 @@
 What changed in each release of pooch_mail.
 
 ## Unreleased
-Nothing yet.
+
+### Security
+- A message's text (`body_text` and `body_html`) is cleared as soon as it's sent or given up on. It used to stay in the table
+  for 30 days, so anyone who could read the table or a backup could use the sign-in and password reset links in it. The
+  address, subject, status, attempts and times are kept as before.
+
+### Added
+- The `keep_bodies` setting, off by default, keeps the text for apps that need a copy of what was sent. The README explains
+  the risk.
+
+### Changed
+- A message that was given up on isn't tried again if you raise `max_attempts` later, since its text is gone. If your app
+  emails something it can't show again, such as a code it stores only as a hash, make sure it can issue a new one.
+
+### Upgrading
+There's no change to the table, but messages already in it keep their text until you clear it. Once the new version is
+running, run this once (change the table name, or the 5, if you set `table` or `max_attempts`):
+
+```sql
+UPDATE email_messages SET body_text = '', body_html = NULL
+WHERE status = 'sent' OR (status = 'failed' AND attempts >= 5);
+```
+
+Don't clear other failed messages: they're still being retried and need their text. Backups made before this still hold it.
 
 ## [0.3.0] - 2026-12-14
 

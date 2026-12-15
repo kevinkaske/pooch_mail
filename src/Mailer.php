@@ -26,6 +26,9 @@ use Throwable;
  * queue() saves a message without sending it, so it can be saved in the same database
  * transaction as the change it's about, and sent with deliver() after the commit.
  *
+ * A message's text is cleared once it's sent or given up on, since it can hold sign-in
+ * links, unless keep_bodies is on.
+ *
  * Each try first claims the message in the table, so a message is never sent by two
  * requests or jobs at once.
  */
@@ -37,6 +40,9 @@ final class Mailer
 	/** The longest address and subject the table holds, in characters */
 	private const MAX_ADDRESS = 320;
 	private const MAX_SUBJECT = 255;
+
+	/** A message whose text was cleared. One waiting to be sent always has text: render() ends it with a line break */
+	private const CLEARED = '(body_text = \'\' AND body_html IS NULL)';
 
 	/** @var array<string,mixed> */
 	private array $settings;
@@ -173,7 +179,7 @@ final class Mailer
 			throw new InvalidArgumentException('The retry limit can\'t be negative.');
 		}
 		// locked_at stays, so prune() counts from that attempt
-		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, last_error = ? WHERE status = ? AND attempts >= ? AND locked_at < ?',
+		$this->db->rawQuery('UPDATE `'.$this->settings['table'].'` SET status = ?, last_error = ?'.$this->clearBodies().' WHERE status = ? AND attempts >= ? AND locked_at < ?',
 			['failed', 'The last attempt stopped before it finished, so the message may or may not have been sent.',
 				'sending', $this->settings['max_attempts'], $this->timestamp($this->now() - self::STALE_AFTER)]);
 
@@ -193,9 +199,9 @@ final class Mailer
 	}
 
 	/**
-	 * Delete messages sent, or last tried before being given up on, more than $days days ago. Messages keep their full
-	 * text, including any sign-in or password reset links, so don't keep them longer than you
-	 * need. Returns how many were deleted.
+	 * Delete messages sent, or last tried before being given up on, more than $days days ago. What's
+	 * left of them by then is who was sent what and when (and the text, with keep_bodies).
+	 * Returns how many were deleted.
 	 */
 	public function prune(int $days = 30): int
 	{
@@ -204,7 +210,7 @@ final class Mailer
 		}
 		// No further back than 1970, so a huge number can't overflow
 		$before = $this->timestamp($this->now() - min($days, intdiv($this->now(), 86400)) * 86400);
-		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND attempts >= ? AND COALESCE(locked_at, created_at) < ?)',
+		$this->db->rawQuery('DELETE FROM `'.$this->settings['table'].'` WHERE (status = ? AND sent_at < ?) OR (status = ? AND (attempts >= ? OR '.self::CLEARED.') AND COALESCE(locked_at, created_at) < ?)',
 			['sent', $before, 'failed', $this->settings['max_attempts'], $before]);
 		return (int) $this->db->count;
 	}
@@ -247,13 +253,14 @@ final class Mailer
 				}
 				(new SymfonyMailer($this->transport ?? Transport::fromDsn($this->settings['dsn'])))->send($email);
 			}
-			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, sent_at = ?, last_error = NULL, locked_at = NULL WHERE id = ?',
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, sent_at = ?, last_error = NULL, locked_at = NULL'.$this->clearBodies().' WHERE id = ?',
 				['sent', $this->timestamp(), $id]);
 			return true;
 		} catch (Throwable $e) {
 			error_log('pooch_mail: email '.$id.' to '.$message['to_email'].' failed (attempt '.$message['attempts'].'): '.$e->getMessage());
 			// locked_at stays as the time of the last attempt, for prune()
-			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ? WHERE id = ?',
+			$givenUp = $message['attempts'] >= $this->settings['max_attempts'];
+			$this->db->rawQuery('UPDATE `'.$table.'` SET status = ?, last_error = ?'.($givenUp ? $this->clearBodies() : '').' WHERE id = ?',
 				['failed', substr($e->getMessage(), 0, 2000), $id]);
 			return false;
 		}
@@ -261,14 +268,21 @@ final class Mailer
 
 	/**
 	 * The condition for a message that may be tried now: waiting or failed with attempts left,
-	 * or stuck "sending" for longer than STALE_AFTER.
+	 * or stuck "sending" for longer than STALE_AFTER. Never one whose text was cleared: raising
+	 * max_attempts would otherwise send messages already given up on, blank.
 	 *
 	 * @return array{string,list<mixed>}
 	 */
 	private function triable(): array
 	{
-		return ['attempts < ? AND (status IN (?, ?) OR (status = ? AND locked_at < ?))',
+		return ['attempts < ? AND (status IN (?, ?) OR (status = ? AND locked_at < ?)) AND NOT '.self::CLEARED,
 			[$this->settings['max_attempts'], 'pending', 'failed', 'sending', $this->timestamp($this->now() - self::STALE_AFTER)]];
+	}
+
+	/** Added to the SET of an update that finishes with a message */
+	private function clearBodies(): string
+	{
+		return $this->settings['keep_bodies'] ? '' : ', body_text = \'\', body_html = NULL';
 	}
 
 	/** Development without a DSN: save the message where you can open it */

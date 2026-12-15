@@ -9,7 +9,8 @@ Email for [Pooch](https://github.com/kevinkaske/pooch) apps.
   requests or jobs at once.
 - Without SMTP settings, development writes messages to `storage/mail/` so you can read them, and production keeps them
   waiting until email is set up.
-- Old messages are deleted after 30 days, since they hold their full text, including any sign-in or reset links.
+- A message's text is cleared from the table as soon as it's sent or given up on, since it can hold sign-in or reset links.
+  What's left (who it went to, the subject, status and times) is deleted after 30 days.
 
 Requires PHP 8.3+, Pooch 1.6+ and MySQL.
 
@@ -64,6 +65,7 @@ All settings, with their defaults:
 | `views` | `emails` | Templates are in `views/emails/`. |
 | `layout` | `_layout` | HTML messages are wrapped in `views/emails/_layout.html.php`, if it exists. `''` for none. |
 | `max_attempts` | `5` | Tries before a message is given up on. |
+| `keep_bodies` | `false` | `true` keeps the text of messages after they're sent or given up on. See [What's kept](#whats-kept). |
 | `dev_folder` | `storage/mail` in the app | Where development writes messages when there's no `dsn`. |
 
 In development, add `/storage/` to your `.gitignore`.
@@ -140,6 +142,22 @@ Create a mailer with the database and config:
 ```php
 $mailer = new PoochMail\Mailer($db, $config);
 ```
+
+### What's kept
+
+A message's text is saved only so it can be tried again. The update that marks a message sent, or failed with no attempts
+left, also empties `body_text` and sets `body_html` to `NULL`. The address, subject, status, attempts and times stay until
+`prune()` deletes the row. Subjects are kept, so don't put sign-in codes or other secrets in them.
+
+If you need a copy of what was sent, set `'keep_bodies' => true`. Anyone who can read the table, or a backup of it, can
+then read every message until it's pruned, and use any sign-in or password reset link in it that still works. Don't turn it
+on in an app that emails such links.
+
+A message given up on can't be sent again once its text is cleared, even if you raise `max_attempts`. If a message
+holds the only copy of something, such as a gift card code your app stores only as a hash, make sure your app can issue a new
+one: with the job running every 5 minutes, a mail server that's down for half an hour can use up all 5 attempts.
+
+In development, the files in `storage/mail/` keep the full text, and nothing deletes them.
 
 ## Templates
 
